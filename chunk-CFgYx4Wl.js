@@ -1,1 +1,0 @@
-import{at as de,ct as ds,vt as h,x as L}from"./chunk-D-dWmlIp.js";import{S as $}from"./main-EFRJIHXQ.js";function m(r){let o=h($),i=!1,n=e=>{e!==i&&(i=e,o.setStageVoiceLine(e))};ds(()=>{let e=r()&&o.isStageAttached()&&o.isMicOn();L(()=>n(e))}),h(de).onDestroy(()=>n(!1))}export{m as t};
