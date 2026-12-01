@@ -1,0 +1,1 @@
+function i(r,e){return`${r}:${e}`}function n(r){return r.slice(0,r.lastIndexOf(`:`))}async function s(r){return await r.toCollection().primaryKeys()}function o(r,e){return r.filter(t=>n(t)===e)}export{s as i,n,o as r,i as t};
