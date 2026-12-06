@@ -6,20 +6,52 @@
     <base href="/raspevki/"/>
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
     <meta name="description" content="Ежедневные распевки с кривой высоты голоса"/>
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FFF1E2"/>
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0A1220"/>
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FFF0EC"/>
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#130C22"/>
+    <!--
+      The first frame: the skin and the scheme stored by ThemeService (SKIN_CONFIG, THEME_CONFIG),
+      on <html> before the stylesheet applies, and the skin's sky in theme-color. Each key has its
+      own try, so a failed read of one leaves the other in force; a foreign value sets nothing, and
+      dusk sets no data-skin. The table copies SKINS (scripts/skins.test.mjs keeps them together).
+    -->
     <script>
       (function () {
+        var skies = {
+          dusk: { light: '#FFF0EC', dark: '#130C22' },
+          graphite: { light: '#EEF2F6', dark: '#0A0E14' },
+          petals: { light: '#FCEDF2', dark: '#180C1C' },
+          fog: { light: '#E9ECEF', dark: '#0F1216' },
+        };
+        var root = document.documentElement;
+        var skin = 'dusk';
+        var theme = null;
         try {
-          var theme = JSON.parse(localStorage.getItem('raspevki.theme.v1'));
-          if (theme === 'light' || theme === 'dark') {
-            document.documentElement.setAttribute('data-theme', theme);
-            var color = theme === 'dark' ? '#0A1220' : '#FFF1E2';
-            document.querySelectorAll('meta[name="theme-color"]').forEach(function (meta) {
-              meta.setAttribute('content', color);
-            });
+          var storedSkin = JSON.parse(localStorage.getItem('raspevki.skin.v1'));
+          if (
+            typeof storedSkin === 'string' &&
+            Object.prototype.hasOwnProperty.call(skies, storedSkin)
+          ) {
+            skin = storedSkin;
           }
         } catch (error) {}
+        try {
+          var storedTheme = JSON.parse(localStorage.getItem('raspevki.theme.v1'));
+          if (storedTheme === 'light' || storedTheme === 'dark') {
+            theme = storedTheme;
+          }
+        } catch (error) {}
+        if (skin !== 'dusk') {
+          root.setAttribute('data-skin', skin);
+        }
+        if (theme !== null) {
+          root.setAttribute('data-theme', theme);
+        }
+        document.querySelectorAll('meta[name="theme-color"]').forEach(function (meta) {
+          var scheme =
+            theme ||
+            (meta.getAttribute('media') === '(prefers-color-scheme: light)' ? 'light' : 'dark');
+          meta.setAttribute('content', skies[skin][scheme]);
+        });
       })();
     </script>
     <meta name="color-scheme" content="light dark"/>
@@ -50,9 +82,9 @@
         font-display: swap;
       }
     </style>
-  <link rel="stylesheet" href="styles-ZEQIST76.css"></head>
+  <link rel="stylesheet" href="styles-OK6KT7WK.css"></head>
   <body>
     <app-root></app-root>
     <noscript>Чтобы приложение работало, включите JavaScript.</noscript>
-  <script src="main-2NSLFCMK.js" type="module"></script></body>
+  <script src="main-EQ7XVNF2.js" type="module"></script></body>
 </html>
