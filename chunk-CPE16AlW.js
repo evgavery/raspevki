@@ -1,0 +1,1 @@
+var n=new Map;function t(r){let e=n.get(r);return e===void 0&&(e=new Intl.PluralRules(r),n.set(r,e)),e}function u(r,e,l){return`${e} ${l[t(r).select(e)]??l.other}`}export{u as t};
