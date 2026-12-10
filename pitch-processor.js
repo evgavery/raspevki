@@ -33,9 +33,89 @@ var DETECTOR_CONFIG = {
   audioFlushSamples: 2048,
   audioPool: 16
 };
+var DETECTOR_PROFILE_LIMITS = {
+  minWindow: 1024,
+  /** Also the largest window a profile's window grows to at a high sample rate. */
+  maxWindow: 8192,
+  /** One render quantum: at most one analysis per `process()` call. */
+  minHop: 128
+};
 function maxLagFor(windowSize, sampleRate2, minHz) {
   return Math.min(Math.floor(sampleRate2 / minHz), Math.floor(windowSize / 2));
 }
+
+// src/audio-core/dsp/lowpass.ts
+var LOWPASS_CONFIG = {
+  /** Q of the two biquads: their product is 1/√2, a 4th-order Butterworth. */
+  q: [0.5412, 1.3066],
+  /** The corner never goes below this. */
+  minHz: 1,
+  /** … nor above this share of the sample rate (the bilinear transform's warping near Nyquist). */
+  maxShareOfRate: 0.45
+};
+var COEFFS = 5;
+var STATE = 4;
+var STAGES = 2;
+var Lowpass4 = class {
+  constructor(sampleRate2) {
+    __publicField(this, "sampleRate");
+    __publicField(this, "c", new Float64Array(STAGES * COEFFS));
+    __publicField(this, "s", new Float64Array(STAGES * STATE));
+    __publicField(this, "corner", 0);
+    this.sampleRate = sampleRate2;
+    this.set(Number.POSITIVE_INFINITY);
+  }
+  /** The corner in Hz, after the clamp. */
+  get cornerHz() {
+    return this.corner;
+  }
+  /** Moves the corner, clamped to [1, 0.45 · sampleRate]; NaN is ignored. Keeps the state. */
+  set(hz) {
+    if (Number.isNaN(hz)) {
+      return;
+    }
+    const top = LOWPASS_CONFIG.maxShareOfRate * this.sampleRate;
+    const clamped = hz < LOWPASS_CONFIG.minHz ? LOWPASS_CONFIG.minHz : hz > top ? top : hz;
+    if (clamped === this.corner) {
+      return;
+    }
+    this.corner = clamped;
+    const w0 = 2 * Math.PI * clamped / this.sampleRate;
+    const cos = Math.cos(w0);
+    const sin = Math.sin(w0);
+    const c = this.c;
+    for (let i = 0; i < STAGES; i++) {
+      const alpha = sin / (2 * LOWPASS_CONFIG.q[i]);
+      const a0 = 1 + alpha;
+      const o = i * COEFFS;
+      c[o] = (1 - cos) / 2 / a0;
+      c[o + 1] = (1 - cos) / a0;
+      c[o + 2] = (1 - cos) / 2 / a0;
+      c[o + 3] = -2 * cos / a0;
+      c[o + 4] = (1 - alpha) / a0;
+    }
+  }
+  run(x) {
+    const c = this.c;
+    const s = this.s;
+    let v = x;
+    for (let i = 0; i < STAGES; i++) {
+      const o = i * COEFFS;
+      const p = i * STATE;
+      const y = c[o] * v + c[o + 1] * s[p] + c[o + 2] * s[p + 1] - c[o + 3] * s[p + 2] - c[o + 4] * s[p + 3];
+      s[p + 1] = s[p];
+      s[p] = v;
+      s[p + 3] = s[p + 2];
+      s[p + 2] = y;
+      v = y;
+    }
+    return v;
+  }
+  /** Forgets the past samples; the corner stays. */
+  reset() {
+    this.s.fill(0);
+  }
+};
 
 // src/audio-core/dsp/fft.ts
 var Fft = class {
@@ -409,6 +489,10 @@ var RecordOutbox = class {
     this.count -= n;
     return n;
   }
+  /** Forgets the queued records (an engine that stops being used, `EngineSwitch`); not counted as dropped. */
+  clear() {
+    this.count = 0;
+  }
 };
 var AudioOutbox = class {
   constructor(capacity) {
@@ -451,6 +535,42 @@ var AudioOutbox = class {
     this.count = 0;
   }
 };
+function warmupEngineSettings(sampleRate2) {
+  return {
+    sampleRate: sampleRate2,
+    windows: DETECTOR_CONFIG.windows,
+    stagger: DETECTOR_CONFIG.stagger,
+    hop: DETECTOR_CONFIG.hop,
+    detector: DETECTOR_CONFIG,
+    dcBlockerHz: DETECTOR_CONFIG.dcBlockerHz,
+    outboxRecords: DETECTOR_CONFIG.outboxRecords,
+    audioOutboxSamples: DETECTOR_CONFIG.audioOutboxSamples
+  };
+}
+function engineSettingsFor(profile, sampleRate2) {
+  let window = profile.window;
+  let hop = profile.hop;
+  while (window < DETECTOR_PROFILE_LIMITS.maxWindow && Math.floor(sampleRate2 / profile.minHz) > window / 2) {
+    window *= 2;
+    hop *= 2;
+  }
+  return {
+    sampleRate: sampleRate2,
+    windows: [window],
+    stagger: [0],
+    hop,
+    detector: {
+      minHz: profile.minHz,
+      maxHz: profile.maxHz,
+      peakThreshold: profile.peakThreshold,
+      silenceRms: DETECTOR_CONFIG.silenceRms
+    },
+    dcBlockerHz: DETECTOR_CONFIG.dcBlockerHz,
+    outboxRecords: DETECTOR_CONFIG.outboxRecords,
+    audioOutboxSamples: DETECTOR_CONFIG.audioOutboxSamples,
+    lowpassHz: profile.lowpassHz
+  };
+}
 var AnalysisEngine = class {
   constructor(settings) {
     __publicField(this, "records");
@@ -461,6 +581,9 @@ var AnalysisEngine = class {
     __publicField(this, "recording", false);
     __publicField(this, "settings");
     __publicField(this, "history");
+    /** The history through the low-pass, same length and write position; null without one. */
+    __publicField(this, "filtered");
+    __publicField(this, "lowpass");
     __publicField(this, "mask");
     __publicField(this, "nextRun");
     __publicField(this, "halfWindows");
@@ -481,6 +604,14 @@ var AnalysisEngine = class {
       size <<= 1;
     }
     this.history = new Float32Array(size);
+    if (settings.lowpassHz === void 0 || settings.lowpassHz === null) {
+      this.filtered = null;
+      this.lowpass = null;
+    } else {
+      this.filtered = new Float32Array(size);
+      this.lowpass = new Lowpass4(settings.sampleRate);
+      this.lowpass.set(settings.lowpassHz);
+    }
     this.mask = size - 1;
     this.detectors = settings.windows.map(
       (w) => new MpmDetector(w, settings.sampleRate, settings.detector)
@@ -514,20 +645,39 @@ var AnalysisEngine = class {
     const mask = this.mask;
     const r = this.dcCoefficient;
     const n = block.length;
+    const lowpass = this.lowpass;
     for (let from = 0; from < n; from += history.length) {
       const to = Math.min(n, from + history.length);
       const pos = this.writePos;
-      for (let i = from; i < to; i++) {
-        const x = block[i];
-        const y = x - this.x1 + r * this.y1;
-        this.x1 = x;
-        this.y1 = y;
-        history[this.writePos] = y;
-        this.writePos = this.writePos + 1 & mask;
-        this.filled++;
-        const end = startFrame + i + 1;
-        if (end >= this.nextAny) {
-          this.runDue(end);
+      if (lowpass === null) {
+        for (let i = from; i < to; i++) {
+          const x = block[i];
+          const y = x - this.x1 + r * this.y1;
+          this.x1 = x;
+          this.y1 = y;
+          history[this.writePos] = y;
+          this.writePos = this.writePos + 1 & mask;
+          this.filled++;
+          const end = startFrame + i + 1;
+          if (end >= this.nextAny) {
+            this.runDue(end);
+          }
+        }
+      } else {
+        const filtered = this.filtered;
+        for (let i = from; i < to; i++) {
+          const x = block[i];
+          const y = x - this.x1 + r * this.y1;
+          this.x1 = x;
+          this.y1 = y;
+          history[this.writePos] = y;
+          filtered[this.writePos] = lowpass.run(y);
+          this.writePos = this.writePos + 1 & mask;
+          this.filled++;
+          const end = startFrame + i + 1;
+          if (end >= this.nextAny) {
+            this.runDue(end);
+          }
         }
       }
       if (this.onset.isArmed) {
@@ -543,6 +693,16 @@ var AnalysisEngine = class {
       this.resetSignalState();
     }
   }
+  /** The low-pass corner in Hz after its clamp, or null when this engine has no low-pass. */
+  get lowpassHz() {
+    return this.lowpass === null ? null : this.lowpass.cornerHz;
+  }
+  /** Moves the low-pass corner (clamped to [1, 0.45 · rate]) and keeps its state; no-op without one. */
+  setLowpass(hz) {
+    if (this.lowpass !== null) {
+      this.lowpass.set(hz);
+    }
+  }
   /** Forgets the history (e.g. after the context resumed), so no window mixes old and new audio. */
   reset() {
     this.resetSignalState();
@@ -555,6 +715,9 @@ var AnalysisEngine = class {
     this.filled = 0;
     this.x1 = 0;
     this.y1 = 0;
+    if (this.lowpass !== null) {
+      this.lowpass.reset();
+    }
     this.nextAny = Number.POSITIVE_INFINITY;
     this.expectedFrame = Number.NaN;
   }
@@ -576,20 +739,22 @@ var AnalysisEngine = class {
   runDue(endFrame) {
     const hop = this.settings.hop;
     const sampleRate2 = this.settings.sampleRate;
+    const filtered = this.filtered;
     let nextAny = Number.POSITIVE_INFINITY;
     for (let d = 0; d < this.nextRun.length; d++) {
       if (this.nextRun[d] <= endFrame) {
         const detector = this.detectors[d];
         if (this.filled >= detector.windowSize) {
-          detector.analyseRing(this.history, this.writePos, this.estimate);
+          detector.analyseRing(filtered ?? this.history, this.writePos, this.estimate);
           const time = (endFrame - this.halfWindows[d]) / sampleRate2;
+          const rms = filtered === null ? this.estimate.rms : this.historyRms(detector.windowSize);
           this.records.push(
             REC_FRAME,
             detector.windowSize,
             time,
             this.estimate.f0Hz,
             this.estimate.confidence,
-            this.estimate.rms
+            rms
           );
         }
         this.nextRun[d] += hop;
@@ -600,6 +765,79 @@ var AnalysisEngine = class {
     }
     this.nextAny = nextAny;
   }
+  /** The rms of the last `size` samples of the unfiltered history, summed as the detector sums. */
+  historyRms(size) {
+    const history = this.history;
+    const mask = this.mask;
+    const start = this.writePos - size;
+    let sumSq = 0;
+    for (let i = 0; i < size; i++) {
+      const v = history[start + i & mask];
+      sumSq += v * v;
+    }
+    return Math.sqrt(sumSq / size);
+  }
+};
+
+// src/audio-core/worklet/engine-switch.ts
+function isUsableProfile(profile, sampleRate2) {
+  const window = profile.window;
+  const hop = profile.hop;
+  const minHz = profile.minHz;
+  const maxHz = profile.maxHz;
+  const peakThreshold = profile.peakThreshold;
+  const lowpassHz = profile.lowpassHz;
+  const limits = DETECTOR_PROFILE_LIMITS;
+  return Number.isInteger(window) && window >= limits.minWindow && window <= limits.maxWindow && (window & window - 1) === 0 && Number.isInteger(hop) && hop >= limits.minHop && hop <= window && minHz > 0 && minHz < maxHz && maxHz < sampleRate2 / 2 && peakThreshold > 0 && peakThreshold <= 1 && (lowpassHz === null || lowpassHz > 0);
+}
+var EngineSwitch = class {
+  constructor(base, sampleRate2) {
+    __publicField(this, "base");
+    __publicField(this, "sampleRate");
+    __publicField(this, "current");
+    this.base = base;
+    this.sampleRate = sampleRate2;
+    this.current = base;
+  }
+  /** The engine `process()` runs now. */
+  get engine() {
+    return this.current;
+  }
+  /**
+   * A usable profile: a new engine takes over. Null, unusable, or one the detector cannot be built
+   * for at this rate: the base engine, reset (nothing changes when the base is already in use).
+   */
+  use(profile) {
+    const next = profile === null ? null : this.build(profile);
+    if (next === null) {
+      if (this.current !== this.base) {
+        this.base.reset();
+        this.switchTo(this.base);
+      }
+      return;
+    }
+    this.switchTo(next);
+  }
+  build(profile) {
+    if (!isUsableProfile(profile, this.sampleRate)) {
+      return null;
+    }
+    try {
+      return new AnalysisEngine(engineSettingsFor(profile, this.sampleRate));
+    } catch {
+      return null;
+    }
+  }
+  switchTo(next) {
+    const left = this.current;
+    left.records.clear();
+    left.audio.clear();
+    left.onset.disarm();
+    next.recording = left.recording;
+    next.records.dropped = left.records.dropped;
+    next.audio.dropped = left.audio.dropped;
+    this.current = next;
+  }
 };
 
 // src/audio-core/worklet/pitch-processor.worklet.ts
@@ -608,20 +846,15 @@ var AUDIO_BYTES = audioMessageBytes(DETECTOR_CONFIG.audioSamplesPerMessage);
 var PitchProcessor = class extends AudioWorkletProcessor {
   constructor() {
     super();
-    __publicField(this, "engine");
+    /** The warm-up's engine, or a listening tool's while its profile is in use. */
+    __publicField(this, "engines");
     __publicField(this, "recordSlots", []);
     __publicField(this, "audioSlots", []);
     __publicField(this, "alive", true);
-    this.engine = new AnalysisEngine({
-      sampleRate,
-      windows: DETECTOR_CONFIG.windows,
-      stagger: DETECTOR_CONFIG.stagger,
-      hop: DETECTOR_CONFIG.hop,
-      detector: DETECTOR_CONFIG,
-      dcBlockerHz: DETECTOR_CONFIG.dcBlockerHz,
-      outboxRecords: DETECTOR_CONFIG.outboxRecords,
-      audioOutboxSamples: DETECTOR_CONFIG.audioOutboxSamples
-    });
+    this.engines = new EngineSwitch(
+      new AnalysisEngine(warmupEngineSettings(sampleRate)),
+      sampleRate
+    );
     for (let i = 0; i < DETECTOR_CONFIG.recordPool; i++) {
       this.recordSlots.push(makeSlot(new ArrayBuffer(RECORD_BYTES), false));
     }
@@ -631,20 +864,21 @@ var PitchProcessor = class extends AudioWorkletProcessor {
     this.port.onmessage = (event) => this.onControl(event.data);
   }
   process(inputs) {
+    const engine = this.engines.engine;
     const input = inputs[0];
     if (input !== void 0 && input.length > 0) {
-      this.engine.processBlock(input[0], currentFrame);
+      engine.processBlock(input[0], currentFrame);
     } else {
-      this.engine.noInput(currentFrame);
+      engine.noInput(currentFrame);
     }
     this.flushRecords();
-    if (this.engine.audio.count >= DETECTOR_CONFIG.audioFlushSamples) {
+    if (engine.audio.count >= DETECTOR_CONFIG.audioFlushSamples) {
       this.flushAudio();
     }
     return this.alive;
   }
   flushRecords() {
-    const records = this.engine.records;
+    const records = this.engines.engine.records;
     while (records.count > 0 && this.recordSlots.length > 0) {
       const slot = this.recordSlots.pop();
       const target = slot.records;
@@ -657,7 +891,7 @@ var PitchProcessor = class extends AudioWorkletProcessor {
     }
   }
   flushAudio() {
-    const audio = this.engine.audio;
+    const audio = this.engines.engine.audio;
     while (audio.count > 0 && this.audioSlots.length > 0) {
       const slot = this.audioSlots.pop();
       const startFrame = audio.startFrame;
@@ -680,25 +914,33 @@ var PitchProcessor = class extends AudioWorkletProcessor {
       return;
     }
     const control = data;
+    const engine = this.engines.engine;
     switch (control.type) {
       case "record":
-        this.engine.recording = control.on;
+        engine.recording = control.on;
         if (!control.on) {
           this.flushAudio();
         }
         break;
       case "onset-arm":
-        this.engine.onset.arm(control.noiseFromFrame, control.noiseUntilFrame, control.untilFrame, {
+        engine.onset.arm(control.noiseFromFrame, control.noiseUntilFrame, control.untilFrame, {
           thresholdFactor: control.thresholdFactor,
           minThreshold: control.minThreshold,
           holdoffFrames: control.holdoffFrames
         });
         break;
       case "onset-disarm":
-        this.engine.onset.disarm();
+        engine.onset.disarm();
         break;
       case "reset":
-        this.engine.reset();
+        engine.reset();
+        break;
+      case "profile":
+        this.flushAudio();
+        this.engines.use(control.profile);
+        break;
+      case "lowpass":
+        engine.setLowpass(control.hz);
         break;
       case "dispose":
         this.alive = false;
