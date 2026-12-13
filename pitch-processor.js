@@ -38,7 +38,9 @@ var DETECTOR_PROFILE_LIMITS = {
   /** Also the largest window a profile's window grows to at a high sample rate. */
   maxWindow: 8192,
   /** One render quantum: at most one analysis per `process()` call. */
-  minHop: 128
+  minHop: 128,
+  /** The largest divisor an overtone check may try. */
+  maxDivisor: 16
 };
 function maxLagFor(windowSize, sampleRate2, minHz) {
   return Math.min(Math.floor(sampleRate2 / minHz), Math.floor(windowSize / 2));
@@ -432,6 +434,227 @@ var OnsetDetector = class {
   }
 };
 
+// src/audio-core/dsp/overtone-check.ts
+var POWER_FLOOR = 1e-30;
+var OvertoneCheck = class {
+  constructor(windowSize, sampleRate2, minHz, settings) {
+    __publicField(this, "windowSize");
+    __publicField(this, "settings");
+    __publicField(this, "minHz");
+    __publicField(this, "fft");
+    __publicField(this, "hamming");
+    __publicField(this, "re");
+    __publicField(this, "im");
+    /** Band levels in dB, indexed by band (valid from `fromBand − 1` to `toBand + 1`). */
+    __publicField(this, "levels");
+    /** The levels of `fromBand … toBand`, reordered by the noise's selection. */
+    __publicField(this, "scratch");
+    __publicField(this, "peakHz");
+    __publicField(this, "peakDb");
+    __publicField(this, "peakWeight");
+    __publicField(this, "binHz");
+    __publicField(this, "fromBand");
+    __publicField(this, "toBand");
+    __publicField(this, "peaks", 0);
+    this.windowSize = windowSize;
+    this.settings = settings;
+    this.minHz = minHz;
+    const size = windowSize * 2;
+    this.fft = new Fft(size);
+    this.re = new Float64Array(size);
+    this.im = new Float64Array(size);
+    this.hamming = new Float64Array(windowSize);
+    for (let i = 0; i < windowSize; i++) {
+      this.hamming[i] = 0.54 - 0.46 * Math.cos(2 * Math.PI * i / (windowSize - 1));
+    }
+    this.binHz = sampleRate2 / size;
+    this.fromBand = Math.max(1, Math.ceil(settings.fromHz / this.binHz));
+    this.toBand = Math.min(size / 2 - 1, Math.floor(settings.toHz / this.binHz));
+    this.levels = new Float64Array(this.toBand + 2);
+    const bands = Math.max(0, this.toBand - this.fromBand + 1);
+    this.scratch = new Float64Array(bands);
+    const most = (bands >> 1) + 1;
+    this.peakHz = new Float64Array(most);
+    this.peakDb = new Float64Array(most);
+    this.peakWeight = new Float64Array(most);
+  }
+  /**
+   * The divisor m for the pitch `f0Hz` of clarity `clarity` found in the last `windowSize` samples
+   * of `ring` before `end` (a power-of-two ring, read as `MpmDetector.analyseRing` reads it): f0 / m
+   * is the note. 1, with no spectrum computed, when f0 is not a positive number, when even f0 / 2
+   * lies under `minHz`, or when the clarity is under `minClarity`.
+   */
+  divisorRing(ring, end, f0Hz, clarity) {
+    if (!(f0Hz > 0) || f0Hz / 2 < this.minHz || !(clarity >= this.settings.minClarity) || this.toBand < this.fromBand) {
+      return 1;
+    }
+    const w = this.windowSize;
+    const mask = ring.length - 1;
+    const start = end - w;
+    const re = this.re;
+    const im = this.im;
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < w; i++) {
+      re[i] = ring[start + i & mask] * this.hamming[i];
+    }
+    this.fft.transform(re, im);
+    this.findPeaks();
+    return this.decide(f0Hz);
+  }
+  /** The levels of the bands and their peaks over the threshold, refined by a parabola. */
+  findPeaks() {
+    const s = this.settings;
+    const re = this.re;
+    const im = this.im;
+    const levels = this.levels;
+    const from = this.fromBand;
+    const to = this.toBand;
+    for (let b = from - 1; b <= to + 1; b++) {
+      levels[b] = 10 * Math.log10(re[b] * re[b] + im[b] * im[b] + POWER_FLOOR);
+    }
+    let loudest = Number.NEGATIVE_INFINITY;
+    const scratch = this.scratch;
+    for (let b = from; b <= to; b++) {
+      const level = levels[b];
+      if (level > loudest) {
+        loudest = level;
+      }
+      scratch[b - from] = level;
+    }
+    const noise = selectNth(scratch, Math.floor(scratch.length * s.noisePercentile));
+    const bottom = loudest - s.rangeDb;
+    const threshold = Math.max(bottom, noise + s.noiseMarginDb);
+    let count = 0;
+    for (let b = from; b <= to; b++) {
+      const y1 = levels[b];
+      if (y1 >= threshold && y1 > levels[b - 1] && y1 >= levels[b + 1]) {
+        const y0 = levels[b - 1];
+        const y2 = levels[b + 1];
+        const curve = y0 - 2 * y1 + y2;
+        const shift = curve < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (y0 - y2) / curve)) : 0;
+        const db = y1 - 0.25 * (y0 - y2) * shift;
+        this.peakHz[count] = (b + shift) * this.binHz;
+        this.peakDb[count] = db;
+        this.peakWeight[count] = Math.min(1, (db - bottom) / s.rangeDb);
+        count++;
+      }
+    }
+    this.peaks = count;
+  }
+  /**
+   * f0 / m for m = 1 … `maxDivisor` while it stays at or above `minHz`: the divisor that passes
+   * every condition of D.9.4 and explains the most, else 1.
+   */
+  decide(f0Hz) {
+    const s = this.settings;
+    let total = 0;
+    for (let p = 0; p < this.peaks; p++) {
+      total += this.peakWeight[p];
+    }
+    if (total <= 0) {
+      return 1;
+    }
+    let explainedW = 0;
+    let overtones = 0;
+    for (let p = 0; p < this.peaks; p++) {
+      const k = this.toothOf(p, f0Hz);
+      if (k > 0) {
+        explainedW += this.peakWeight[p];
+        if (k >= 2) {
+          overtones += Math.pow(10, this.peakDb[p] / 10);
+        }
+      }
+    }
+    const first = explainedW / total;
+    let best = 1;
+    let bestExplained = first;
+    for (let m = 2; m <= s.maxDivisor; m++) {
+      const fc = f0Hz / m;
+      if (fc < this.minHz) {
+        break;
+      }
+      let explained = 0;
+      let own = 0;
+      let ownEnergy = 0;
+      for (let p = 0; p < this.peaks; p++) {
+        const k = this.toothOf(p, fc);
+        if (k > 0) {
+          const weight = this.peakWeight[p];
+          explained += weight;
+          if (weight >= s.ownMinWeight && gcd(k, m) === 1) {
+            own++;
+            ownEnergy += Math.pow(10, this.peakDb[p] / 10);
+          }
+        }
+      }
+      explained /= total;
+      if (own >= s.minOwnPeaks && explained >= s.minExplained && explained - first >= s.minGain && ownEnergy >= s.ownToOvertones * overtones && explained > bestExplained + (best === 1 ? 0 : s.betterBy)) {
+        best = m;
+        bestExplained = explained;
+      }
+    }
+    return best;
+  }
+  /** The tooth k of `fc` that peak `p` stands on, or 0 when it stands on none (D.9.3). */
+  toothOf(p, fc) {
+    const s = this.settings;
+    const hz = this.peakHz[p];
+    const k = Math.round(hz / fc);
+    if (k < 1) {
+      return 0;
+    }
+    const at = k * fc;
+    const dev = hz - at;
+    const low = -(s.toleranceHz + s.flatShare * at);
+    const high = s.toleranceHz + Math.min(s.maxStretch, s.stretchPerK2 * k * k) * at;
+    return dev >= low && dev <= high && Math.abs(dev) < s.maxStepShare * fc ? k : 0;
+  }
+};
+function gcd(a, b) {
+  let x = a;
+  let y = b;
+  while (y !== 0) {
+    const r = x % y;
+    x = y;
+    y = r;
+  }
+  return x;
+}
+function selectNth(values, n) {
+  let lo = 0;
+  let hi = values.length - 1;
+  const at = Math.max(0, Math.min(hi, n));
+  while (lo < hi) {
+    const pivot = values[lo + hi >> 1];
+    let i = lo;
+    let j = hi;
+    while (i <= j) {
+      while (values[i] < pivot) {
+        i++;
+      }
+      while (values[j] > pivot) {
+        j--;
+      }
+      if (i <= j) {
+        const t = values[i];
+        values[i] = values[j];
+        values[j] = t;
+        i++;
+        j--;
+      }
+    }
+    if (at <= j) {
+      hi = j;
+    } else if (at >= i) {
+      lo = i;
+    } else {
+      return values[at];
+    }
+  }
+  return values[at];
+}
+
 // src/audio-core/worklet/protocol.ts
 var PROCESSOR_NAME = "pitch-processor";
 var MSG_RECORDS = 1;
@@ -568,7 +791,8 @@ function engineSettingsFor(profile, sampleRate2) {
     dcBlockerHz: DETECTOR_CONFIG.dcBlockerHz,
     outboxRecords: DETECTOR_CONFIG.outboxRecords,
     audioOutboxSamples: DETECTOR_CONFIG.audioOutboxSamples,
-    lowpassHz: profile.lowpassHz
+    lowpassHz: profile.lowpassHz,
+    overtones: profile.overtones ?? null
   };
 }
 var AnalysisEngine = class {
@@ -584,6 +808,8 @@ var AnalysisEngine = class {
     /** The history through the low-pass, same length and write position; null without one. */
     __publicField(this, "filtered");
     __publicField(this, "lowpass");
+    /** One overtone check per detector, or null without one. */
+    __publicField(this, "checks");
     __publicField(this, "mask");
     __publicField(this, "nextRun");
     __publicField(this, "halfWindows");
@@ -615,6 +841,10 @@ var AnalysisEngine = class {
     this.mask = size - 1;
     this.detectors = settings.windows.map(
       (w) => new MpmDetector(w, settings.sampleRate, settings.detector)
+    );
+    const overtones = settings.overtones;
+    this.checks = overtones === void 0 || overtones === null ? null : settings.windows.map(
+      (w) => new OvertoneCheck(w, settings.sampleRate, settings.detector.minHz, overtones)
     );
     this.nextRun = new Float64Array(settings.windows.length);
     this.halfWindows = new Float64Array(settings.windows.map((w) => w / 2));
@@ -746,13 +976,22 @@ var AnalysisEngine = class {
         const detector = this.detectors[d];
         if (this.filled >= detector.windowSize) {
           detector.analyseRing(filtered ?? this.history, this.writePos, this.estimate);
+          let f0Hz = this.estimate.f0Hz;
+          if (this.checks !== null && f0Hz > 0) {
+            f0Hz /= this.checks[d].divisorRing(
+              this.history,
+              this.writePos,
+              f0Hz,
+              this.estimate.confidence
+            );
+          }
           const time = (endFrame - this.halfWindows[d]) / sampleRate2;
           const rms = filtered === null ? this.estimate.rms : this.historyRms(detector.windowSize);
           this.records.push(
             REC_FRAME,
             detector.windowSize,
             time,
-            this.estimate.f0Hz,
+            f0Hz,
             this.estimate.confidence,
             rms
           );
@@ -787,8 +1026,14 @@ function isUsableProfile(profile, sampleRate2) {
   const maxHz = profile.maxHz;
   const peakThreshold = profile.peakThreshold;
   const lowpassHz = profile.lowpassHz;
+  const overtones = profile.overtones;
   const limits = DETECTOR_PROFILE_LIMITS;
-  return Number.isInteger(window) && window >= limits.minWindow && window <= limits.maxWindow && (window & window - 1) === 0 && Number.isInteger(hop) && hop >= limits.minHop && hop <= window && minHz > 0 && minHz < maxHz && maxHz < sampleRate2 / 2 && peakThreshold > 0 && peakThreshold <= 1 && (lowpassHz === null || lowpassHz > 0);
+  return Number.isInteger(window) && window >= limits.minWindow && window <= limits.maxWindow && (window & window - 1) === 0 && Number.isInteger(hop) && hop >= limits.minHop && hop <= window && minHz > 0 && minHz < maxHz && maxHz < sampleRate2 / 2 && peakThreshold > 0 && peakThreshold <= 1 && (lowpassHz === null || lowpassHz > 0) && (overtones === void 0 || overtones === null || isUsableOvertones(overtones, sampleRate2));
+}
+function isUsableOvertones(o, sampleRate2) {
+  const atLeast0 = (v) => Number.isFinite(v) && v >= 0;
+  const share = (v) => atLeast0(v) && v <= 1;
+  return share(o.minClarity) && Number.isFinite(o.fromHz) && o.fromHz > 0 && o.fromHz < o.toHz && o.toHz < sampleRate2 / 2 && Number.isFinite(o.rangeDb) && o.rangeDb > 0 && atLeast0(o.noisePercentile) && o.noisePercentile < 1 && Number.isFinite(o.noiseMarginDb) && Number.isInteger(o.maxDivisor) && o.maxDivisor >= 1 && o.maxDivisor <= DETECTOR_PROFILE_LIMITS.maxDivisor && atLeast0(o.toleranceHz) && atLeast0(o.flatShare) && atLeast0(o.stretchPerK2) && atLeast0(o.maxStretch) && Number.isFinite(o.maxStepShare) && o.maxStepShare > 0 && o.maxStepShare <= 0.5 && share(o.ownMinWeight) && Number.isInteger(o.minOwnPeaks) && o.minOwnPeaks >= 1 && share(o.minExplained) && atLeast0(o.minGain) && atLeast0(o.ownToOvertones) && atLeast0(o.betterBy);
 }
 var EngineSwitch = class {
   constructor(base, sampleRate2) {
