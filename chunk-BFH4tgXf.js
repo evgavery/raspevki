@@ -1,0 +1,1 @@
+import{at as de,ct as ds,vt as h,x as L}from"./chunk-B-r5BbJ6.js";import{A as Z}from"./main-XRGZT7FL.js";function m(r){let o=h(Z),i=!1,n=e=>{e!==i&&(i=e,o.setStageVoiceLine(e))};ds(()=>{let e=r()&&o.isStageAttached()&&o.isMicOn();L(()=>n(e))}),h(de).onDestroy(()=>n(!1))}export{m as t};
